@@ -1,0 +1,13 @@
+# Build artifacts — compilar localmente via scout/build.bat
+*.exe
+*.obj
+*.ilk
+*.pdb
+
+# Dumps do jogo e binarios de terceiros NAO vao pro repo
+# (obter em InsideExploit/rob-run-sdk e unknowncheats.me)
+*.zip
+robrun_dump.cs
+script.json
+uc40/
+*-ref/

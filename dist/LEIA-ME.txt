@@ -1,0 +1,47 @@
+====================================================================
+   C4PT0R ROB RUN - Pacote do cliente
+====================================================================
+
+CONTEUDO
+--------------------------------------------------------------------
+  C4pt0r-Scout.exe ....... capturador ao vivo (ferramenta de RE)
+  Instalar-C4pt0r.bat .... cria atalhos na Area de Trabalho
+  Atualizar.bat ......... atualizador automatico
+  updater.ps1 ........... motor do atualizador (nao mexa)
+  version.txt ........... versao instalada (nao mexa)
+
+
+PASSO A PASSO
+--------------------------------------------------------------------
+  1. Extraia TODOS os arquivos do ZIP para uma pasta
+     (ex: Documentos\C4pt0r-ROB-RUN). NAO rode de dentro do ZIP.
+
+  2. Rode "Instalar-C4pt0r.bat" uma vez — ele cria os atalhos
+     "C4pt0r Scout" e "C4pt0r Atualizar" na Area de Trabalho.
+
+  3. Abra o ROB RUN normalmente e entre num servidor.
+
+  4. Rode "C4pt0r Scout" COMO ADMINISTRADOR.
+
+  5. No console do Scout:
+       attach            -> anexa no RobRun.exe
+       modules           -> lista os modulos (GameAssembly.dll etc)
+       klass <nome>      -> resolve a classe (ex: klass Game.Game)
+       find <nome>       -> varre o heap atras de instancias
+       dump/probe/char   -> inspeciona objetos
+       watch <addr>      -> monitora campos ao vivo
+
+  Use "help" pra ver todos os comandos.
+
+
+ATUALIZACOES
+--------------------------------------------------------------------
+  O atalho "C4pt0r Atualizar" baixa a versao nova sozinho.
+  Feche o Scout e o ROB RUN antes de atualizar.
+
+
+SUPORTE
+--------------------------------------------------------------------
+  Discord: https://discord.gg/PhkbhxMBy
+  Loja:    https://c4pt0r-store.eletrify.me
+====================================================================
