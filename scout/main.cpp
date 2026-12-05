@@ -16,6 +16,8 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <thread>
 
 #pragma comment(lib, "user32.lib")
@@ -38,6 +40,15 @@ static const KlassEntry kKlasses[] = {
     { "Models.Models.Helicopter.HelicopterModel", 135898896 },
     { "Models.Models.Vehicle.VehicleModel", 136417824 },
     { "Game.Battle.BattleEntitiesUpdater",  136699872 },
+    { "Game.Battle.BattleModel",            136714424 },
+    { "Game.GameModel",                     136122888 },
+    { "Game.Battle.EntityModel.BattleCharacter.BattleCharacterEntityModel", 136670752 },
+    { "Game.Battle.EntityModel.BattleCharacter.BattleCharacterClientModel", 136666592 },
+    { "Game.Battle.EntityModel.BattleCharacter.PlayerSexEntityViewUpdater", 135848712 },
+    { "Game.Global.EpicOnlineServices.EosGlobalModel", 135901472 },
+    { "Cinemachine.CinemachineCore",        136233272 },
+    { "Models.ReferencesProject.Descriptions.Inventory.InventoryItemDescriptions", 136888104 },
+    { "Models.ReferencesProject.Descriptions.Weapon.WeaponDescriptions", 136548384 },
     { "UnityEngine.Transform",              136117648 },
     { "UnityEngine.Camera",                 135849928 },
     { "UnityEngine.GameObject",             136123696 },
@@ -606,6 +617,161 @@ static void cmdVpos(uintptr_t viewAddr) {
     }
 }
 
+// ---- map: full object-graph crawler -> JSONL asset dump
+// BFS from a root object; every managed object gets klass name + field scan.
+// Pointer fields that resolve to another managed object are followed (depth
+// limited); strings and scalars recorded inline. Output = complete live map.
+struct MapNode { uintptr_t addr; int depth; };
+
+static std::string jsonEsc(const std::string& s) {
+    std::string o; o.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += c; }
+        else if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, 8, "\\u%04x", c); o += b; }
+        else o += c;
+    }
+    return o;
+}
+
+static void cmdMap(uintptr_t root, int maxDepth, int maxNodes, const char* outPath) {
+    if (!isPtr(root)) { puts("  [!] bad root"); return; }
+    FILE* f = nullptr;
+    if (outPath) fopen_s(&f, outPath, "w");
+    if (!f) fopen_s(&f, "map.jsonl", "w");
+    if (!f) { puts("  [!] cannot open output"); return; }
+
+    std::unordered_map<uintptr_t, std::string> kcache;
+    auto kname = [&](uintptr_t k) -> const std::string& {
+        auto it = kcache.find(k);
+        if (it != kcache.end()) return it->second;
+        char nm[96]{};
+        std::string s = klassName(k, nm, sizeof(nm)) ? nm : "?";
+        return kcache.emplace(k, std::move(s)).first->second;
+    };
+
+    std::unordered_set<uintptr_t> seen;
+    std::vector<MapNode> q{ { root, 0 } };
+    std::map<std::string, int> hist;
+    size_t nodes = 0, edges = 0;
+    const int FIELD_LO = 0x10, FIELD_HI = 0x400;
+
+    while (!q.empty() && (int)nodes < maxNodes) {
+        MapNode n = q.back(); q.pop_back();
+        if (!seen.insert(n.addr).second) continue;
+        ++nodes;
+
+        uintptr_t klass = g_proc.readOr<uintptr_t>(n.addr, 0);
+        const std::string& kn = kname(klass);
+        hist[kn]++;
+
+        // write node header
+        fprintf(f, "{\"a\":\"0x%llx\",\"k\":\"%s\",\"d\":%d,\"f\":{",
+                (unsigned long long)n.addr, jsonEsc(kn).c_str(), n.depth);
+
+        bool first = true;
+        for (uintptr_t off = FIELD_LO; off < FIELD_HI; off += 8) {
+            uintptr_t v = g_proc.readOr<uintptr_t>(n.addr + off, 0);
+            if (!v) continue;
+            if (!first) fputc(',', f);
+            first = false;
+            fprintf(f, "\"%x\":", (unsigned)off);
+
+            if (isPtr(v)) {
+                // string?
+                std::string s = g_proc.readIl2CppString(v);
+                if (!s.empty() && s.size() < 200) {
+                    fprintf(f, "\"str:%s\"", jsonEsc(s).c_str());
+                    continue;
+                }
+                // managed object? (klass ptr resolves to a name)
+                uintptr_t vk = g_proc.readOr<uintptr_t>(v, 0);
+                char kn2[96]{};
+                if (isPtr(vk) && klassName(vk, kn2, sizeof(kn2))) {
+                    fprintf(f, "\"obj:%s@0x%llx\"", jsonEsc(kn2).c_str(),
+                            (unsigned long long)v);
+                    ++edges;
+                    if (n.depth < maxDepth && q.size() < (size_t)maxNodes * 4)
+                        q.push_back({ v, n.depth + 1 });
+                    continue;
+                }
+                fprintf(f, "\"ptr:0x%llx\"", (unsigned long long)v);
+            } else {
+                // scalar: low dword as int + float interpretations
+                int32_t lo = (int32_t)(v & 0xFFFFFFFF);
+                float flo; memcpy(&flo, &lo, 4);
+                fprintf(f, "\"i:%d,f:%.4g\"", lo, flo);
+            }
+        }
+        fprintf(f, "}}\n");
+        if (nodes % 500 == 0) {
+            printf("  ... %zu nodes, %zu queued, %zu classes\n",
+                   nodes, q.size(), hist.size());
+            fflush(stdout);
+        }
+    }
+    fclose(f);
+
+    printf("  map done: %zu nodes, %zu edges, %zu classes -> %s\n",
+           nodes, edges, hist.size(), outPath ? outPath : "map.jsonl");
+    // top classes
+    std::vector<std::pair<std::string,int>> v(hist.begin(), hist.end());
+    std::sort(v.begin(), v.end(), [](auto&a, auto&b){return a.second>b.second;});
+    for (size_t i = 0; i < v.size() && i < 40; ++i)
+        printf("    %-58s %d\n", v[i].first.c_str(), v[i].second);
+}
+
+// deterministic root chain (no heap scan):
+//   Game -> GameModel@0xD8 -> BattleModel@0x10 -> BattleEntitiesModel@0x90
+namespace ROOT {
+    constexpr uintptr_t Game_GameModel      = 0xD8;
+    constexpr uintptr_t GM_BattleModel      = 0x10;
+    constexpr uintptr_t BM_BattleEntities   = 0x90;
+    constexpr uintptr_t BM_PlayerRotInput   = 0x40;
+    constexpr uintptr_t BM_PlayerMoveInput  = 0x48;
+    constexpr uintptr_t BM_BattleInput      = 0x50;
+    constexpr uintptr_t BM_AimTarget        = 0x198;
+    constexpr uintptr_t BM_CharacterSlots   = 0x248;
+    constexpr uintptr_t BM_Vehicles         = 0x338;
+    constexpr uintptr_t BM_BattleCamera     = 0x358;
+    constexpr uintptr_t BM_CharsInVehicles  = 0x398;
+    constexpr uintptr_t BM_PartyAccess      = 0x448;
+    constexpr uintptr_t BM_VisibleRobbers   = 0x5B0;
+}
+
+// chain <Game addr>: resolve full deterministic path to battle state
+static void cmdChain(uintptr_t gameAddr) {
+    printf("  Game @0x%llx\n", (unsigned long long)gameAddr);
+    uintptr_t gm = g_proc.readOr<uintptr_t>(gameAddr + ROOT::Game_GameModel, 0);
+    printf("    GameModel            = 0x%llx\n", (unsigned long long)gm);
+    if (!isPtr(gm)) { puts("  [!] no GameModel (in match/menu?)"); return; }
+    uintptr_t bm = g_proc.readOr<uintptr_t>(gm + ROOT::GM_BattleModel, 0);
+    printf("    BattleModel          = 0x%llx\n", (unsigned long long)bm);
+    if (!isPtr(bm)) { puts("  [!] no BattleModel (not in match — lobby?)"); return; }
+    uintptr_t bem = g_proc.readOr<uintptr_t>(bm + ROOT::BM_BattleEntities, 0);
+    printf("    BattleEntitiesModel  = 0x%llx\n", (unsigned long long)bem);
+    printf("    PlayerRotInput       = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_PlayerRotInput, 0));
+    printf("    PlayerMoveInput      = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_PlayerMoveInput, 0));
+    printf("    BattleInput          = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_BattleInput, 0));
+    printf("    AimTarget            = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_AimTarget, 0));
+    printf("    CharacterSlots       = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_CharacterSlots, 0));
+    printf("    VehiclesModel        = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_Vehicles, 0));
+    printf("    BattleCameraModel    = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_BattleCamera, 0));
+    printf("    CharsInVehicles      = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_CharsInVehicles, 0));
+    printf("    PartyAccess          = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_PartyAccess, 0));
+    printf("    VisibleRobbers       = 0x%llx\n",
+           (unsigned long long)g_proc.readOr<uintptr_t>(bm + ROOT::BM_VisibleRobbers, 0));
+    if (isPtr(bem)) puts("  -> use: players <bem> | bem <bem> | views <updater>");
+}
+
 // watch: refresh dump of an object's first fields
 static void cmdWatch(uintptr_t addr, int nf, int ms) {
     printf("  watching 0x%llx @%dms — any key+enter stops\n",
@@ -731,6 +897,8 @@ commands:
   bem <addr>          BattleEntitiesModel header + entity census
   views <addr> [n]    BattleEntitiesUpdater -> character views + head pos
   vpos <viewaddr>     single BattleCharacterEntityView -> head/spine pos
+  map <addr> [depth] [max] [file]  crawl object graph -> JSONL asset dump
+  chain <gameaddr>    Game->GameModel->BattleModel->BEM deterministic path
   watch <addr> [n] [ms]  live-refresh object fields
   cls <addr>          read klass name of object ptr
   regions             list scanned memory regions
@@ -753,6 +921,7 @@ int main() {
         char* a1 = strtok(nullptr, " \t\r\n");
         char* a2 = strtok(nullptr, " \t\r\n");
         char* a3 = strtok(nullptr, " \t\r\n");
+        char* a4 = strtok(nullptr, " \t\r\n");
 
         std::string c = cmd;
         std::transform(c.begin(), c.end(), c.begin(), ::tolower);
@@ -836,6 +1005,17 @@ int main() {
         else if (c == "vpos") {
             if (a1) cmdVpos(strtoull(a1, nullptr, 16));
             else puts("  usage: vpos <view addr>");
+        }
+        else if (c == "map") {
+            if (!a1) { puts("  usage: map <rootaddr> [depth=4] [maxnodes=20000] [file]"); continue; }
+            uintptr_t root = strtoull(a1, nullptr, 16);
+            int depth = a2 ? atoi(a2) : 4;
+            int maxn  = a3 ? atoi(a3) : 20000;
+            cmdMap(root, depth, maxn, a4);
+        }
+        else if (c == "chain") {
+            if (a1) cmdChain(strtoull(a1, nullptr, 16));
+            else puts("  usage: chain <Game addr>");
         }
         else if (c == "watch" || c == "w") {
             if (a1) cmdWatch(strtoull(a1, nullptr, 16),
